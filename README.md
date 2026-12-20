@@ -1,100 +1,75 @@
 # Dodecoder
 
-Pure TypeScript, zero-WebAssembly client-side anti-forensics engine. Primary focus is pixel-level image decontamination and sensor fingerprint disruption in browser memory; secondary scope is honest, in-memory MP4/MOV container metadata scrubbing without bitstream re-encoding.
+Client-side anti-forensics engine written in pure TypeScript with zero runtime dependencies and zero WebAssembly (`0 .wasm` in `src/` and `dist/`).
 
-## 1. Scope and Threat Model
+## Scope
 
-Dodecoder executes strictly client-side in pure TypeScript with zero runtime dependencies and zero WebAssembly binaries (`0 .wasm` artifacts in `src/` and `dist/`).
+| Input | Behavior | Output |
+| --- | --- | --- |
+| JPEG, PNG, WebP, BMP, TIFF, GIF | Full pixel decode, perturbation, and re-synthesis (animated inputs flattened to one frame) | Static RFC 9649 WebP |
+| MP4, MOV | In-memory container metadata scrubbing only (no bitstream re-encoding) | MP4 / MOV |
+| MP3, WAV, OGG, FLAC, AAC, M4A | Rejected (`UnsupportedMediaFormatError`, `AUDIO_UNSUPPORTED`) | None |
+| MKV, WebM, other `video/*` | Rejected (`UnsupportedMediaFormatError`, `CONTAINER_UNSUPPORTED`) | None |
 
-### Primary Priority: Images (Full Pixel Re-Synthesis)
-Mitigates:
-1. Metadata and Location: EXIF, GPS coordinates, serial numbers, timestamps, XMP, and ICC/display calibration profiles (`iCCP`, `cHRM`, `gAMA`, `APP2`, WebP `ICCP`).
-2. Embedded Thumbnails: IFD1 preview buffers eliminated by full pixel decode and re-encode.
-3. MakerNotes: Proprietary OEM binary structures eliminated by one-way raster reconstruction.
-4. Sensor Silicon Noise (PRNU): Attenuated via Daubechies-4 DWT + 5x5 subband Wiener filtering and desynchronized via bicubic micro-affine transforms.
-5. Steganography: Mitigated via spatial micro-resampling, 3x3 median filtering, forced YUV 4:2:0 chroma subsampling, CSPRNG visibility dithering, heteroscedastic CMOS noise, and alpha-channel anti-steganography.
-6. Container Signatures: Emits strictly RFC 9649 WebP containers using a strict chunk whitelist with zero container padding and zero `JUNK` chunks.
+Video non-goals: `mdat` is untouched, so `stco`/`co64` offsets remain valid and encoder SEI payloads inside the bitstream are unchanged.
 
-### Secondary Scope: MP4 and MOV Video (Container Metadata Only)
-Mitigates:
-1. Container Metadata Atoms: Scrubs `udta`, `meta`, `ilst`, `uuid`, `cprt`, `XMP_`, `keys`, QuickTime `0xA9`-prefixed atoms, and residual payloads inside pre-existing `free`/`skip` boxes in-place with zero-filled `free` boxes of identical size.
-2. Track and Handler Leaks: Removes non-`vide`/`soun` tracks (e.g., subtitle/text/telemetry tracks) via in-place `free` replacement and zeroes `hdlr.name`, `pre_defined`, and QuickTime `component_manufacturer` while keeping `handler_type` intact.
-3. Container Timestamps: Zeroes `creation_time` and `modification_time` in `mvhd`, `tkhd`, and `mdhd` honoring FullBox version 0 (32-bit) and version 1 (64-bit) layouts without corrupting `timescale`, `track_ID`, or `duration`.
-4. Explicit Non-Goals for Video: Dodecoder performs in-memory container metadata scrubbing only. It does NOT perform frame or bitstream re-encoding (no WebCodecs transcoding, no OPFS disk staging, and no `mdat` mutation), so H.264/H.265/AAC bitstreams and `stco`/`co64` chunk offsets remain playable, while bitstream-level encoder SEI payloads remain unchanged.
+## Architecture
 
-### Explicitly Unsupported Formats
-- Standalone Audio: Permanently removed. MP3, WAV, OGG, FLAC, AAC, and M4A inputs are explicitly rejected at the pipeline boundary (`UnsupportedMediaFormatError` with code `AUDIO_UNSUPPORTED`). No ENF filtering or ID3 stripping is performed.
-- MKV and WebM Containers: Explicitly rejected at the pipeline boundary (`UnsupportedMediaFormatError` with code `CONTAINER_UNSUPPORTED`).
+### Image Pipeline (`src/core/image/`, `src/core/workers/image.worker.ts`)
+- Header guard (`image-header-guard.ts`): parses JPEG, PNG, WebP (`VP8`, `VP8L`, `VP8X`), GIF, BMP, and TIFF dimensions fail-closed before `createImageBitmap`.
+- Single-pass decode (`bitmap-lifecycle.ts`): deterministic `ImageBitmap.close()` on success, error, or abort; proportional downscale to `1920px` max edge.
+- PRNU defense (`prnu-defense.ts`): 1-level Daubechies-4 2D DWT with 5x5 subband adaptive Wiener filter, followed by Keys bicubic (`a = -0.5`) micro-affine desynchronization.
+- Decontamination (`decontamination.ts`, `poisson-gaussian.ts`): Catmull-Rom micro-resampling, 3x3 median filter (WebGL with CPU `median9` fallback), YUV 4:2:0 subsampling, CSPRNG dithering, heteroscedastic Poisson-Gaussian noise, and alpha anti-steganography.
+- Container emission (`icc-sanitizer.ts`): canvas WebP encode with strict RIFF chunk whitelist (`VP8 `, `VP8L`, `ALPH`, `ANIM`, `ANMF`, reconstructed `VP8X` only when needed). No `JUNK` chunks or padding.
 
-## 2. Architecture and Pipeline
+### MP4/MOV Scrubber (`src/core/media/media-sanitizer.ts`, `src/core/workers/media.worker.ts`)
+- Runs in-memory in a worker (with main-thread fallback), transferring the exact sanitized `Uint8Array` slice and zeroizing intermediate buffers in `try/finally`.
+- Validates `boxSize === 0`, `boxSize === 1` (64-bit `largesize >= 16`), and invalid `2 <= boxSize < 8` across `moov`/`trak`/`mdia` and `moof`/`traf`.
+- Replaces `udta`, `meta`, `ilst`, `uuid`, `cprt`, `XMP_`, `keys`, `0xA9`-prefixed atoms, residual `free`/`skip` payloads, and non-`vide`/`soun` tracks with same-size zero-filled `free` boxes.
+- Zeroes `hdlr.name`, `pre_defined`, `component_manufacturer`, and `creation_time`/`modification_time` in `mvhd`, `tkhd`, and `mdhd` (v0/v1).
 
-### Image Sanitization Pipeline (`src/core/image/`, `src/core/workers/image.worker.ts`)
-- Pre-Decode Decompression-Bomb Guard (`src/core/image/image-header-guard.ts`): Pure header dimension parser supporting JPEG, PNG, WebP (VP8, VP8L, VP8X), GIF, BMP, and TIFF. Enforces `MAX_IMAGE_DIMENSION = 16384` and `MAX_IMAGE_PIXELS = 64_000_000` with a strict fail-closed policy on invalid or unrecognized headers before `createImageBitmap` is ever invoked.
-- Single-Pass Worker Decode and 1920px Cap: Decodes once inside `withManagedImageBitmap` (`src/core/image/bitmap-lifecycle.ts`, guaranteeing deterministic `ImageBitmap.close()` on success, error, or abort), caps maximum edge to 1920px with `imageSmoothingQuality = 'high'`, and processes directly on a single canvas without intermediate PNG round-trips or outer 2048px tile loops. Animated GIF/APNG/WebP inputs are flattened to a single static frame.
-- PRNU Defense (`src/core/image/prnu-defense.ts`):
-  1. 1-level Daubechies-4 (8-tap) 2D DWT with 5x5 subband adaptive Wiener filter (`ACTIVE_TILE_SIZE = 512`, `DWT_TILE_HALO = 16`, untouched source halo snapshot for multi-tile reads, calibrated `CALIBRATED_MAX_DELTA_LUMA = 8.0`).
-  2. Bicubic Keys (`a = -0.5`) micro-affine desynchronization (rotation in +/- [0.1, 0.3] deg, anisotropic scale in [0.995, 0.999]) with premultiplied alpha handling and circular ring-buffer memory management.
-- Deep Decontamination (`src/core/image/decontamination.ts`, `src/core/image/poisson-gaussian.ts`):
-  1. Spatial micro-resampling (premultiplied alpha Catmull-Rom bicubic).
-  2. 3x3 median filter (WebGL shader with explicit `UNPACK_FLIP_Y_WEBGL` and GPU resource cleanup, with deterministic CPU `median9` fallback).
-  3. Forced YUV 4:2:0 chroma subsampling.
-  4. CSPRNG visibility dithering (`crypto.getRandomValues`, <= 65536 B chunks).
-  5. Heteroscedastic CMOS Poisson-Gaussian noise (`sigma^2 = 0.02 * I + 1.0`, preserving zero RGB under `alpha = 0`).
-  6. Alpha anti-steganography (`sanitizeAlphaChannel`: `|delta alpha| <= 3`, snaps near-opaque `[252..255]` to `255` and drops alpha channel on opaque outputs, zeroes RGB under `alpha <= 3`).
-- Native RFC 9649 WebP Encoding (`src/core/image/icc-sanitizer.ts`): Encodes via native canvas WebP (`WEBP_QUALITY = 0.6`, failing closed with `WEBP_ENCODE_UNSUPPORTED` rather than silently emitting PNG), then filters RIFF chunks through a strict whitelist (`VP8 `, `VP8L`, `ALPH`, `ANIM`, `ANMF`, reconstructed `VP8X` only when needed) with zero `JUNK` chunk and zero container padding.
+### Finalization, Export, and Security
+- Finalizer (`src/core/forensic/finalize-output.ts`): computes `sha256`, `sanitizedName`, `sanitizedSize`, `format`, and `auditAfter` directly from the final delivered bytes.
+- Inspectors (`exif-inspector.ts`, `marker-parser.ts`): non-throwing EXIF and container marker parsers.
+- ZIP export (`src/core/utils/zip-export.ts`): DataView STORED writer, cascading filename deduplication before bounds check, static MS-DOS timestamp, zero extra fields, and buffer zeroization in `try/finally`.
+- Browser hardening (`index.html`, `src/ui/`): strict meta CSP (no `'unsafe-inline'`, `'unsafe-eval'`, or `'wasm-unsafe-eval'`), DOM-API-only rendering, and `AbortController` queue cancellation.
 
-### MP4/MOV Container Sanitization (`src/core/media/media-sanitizer.ts`, `src/core/workers/media.worker.ts`)
-- Enforces an explicit 256 MiB (`268435456` bytes) in-memory ceiling before `arrayBuffer()` allocation (`MediaFileSizeLimitError`), runs strictly in-memory in a dedicated worker (with main-thread fallback), and transfers only the exact sanitized `Uint8Array` slice (`byteOffset === 0`, `byteLength === buffer.byteLength`), zeroizing intermediate buffers in `try/finally`.
-- Validates ISOBMFF box bounds for `boxSize === 0` (to container EOF), `boxSize === 1` (64-bit `largesize >= 16`), and invalid `2 <= boxSize < 8` safely without throwing, recursing through both movie (`moov`/`trak`/`mdia`) and fragmented (`moof`/`traf`) containers.
-- Leaves `mdat` untouched and replaces scrubbed metadata boxes and non-`vide`/`soun` tracks with exact-size zero-filled `free` boxes so `stco`/`co64` offsets remain valid for playback.
+## Requirements
 
-### Output Finalization, SHA-256 Naming, and PKZIP Export
-- Authoritative Finalization (`src/core/forensic/finalize-output.ts`): `finalizeSanitizedOutput` snapshots the exact final delivered bytes and derives `sha256`, `sanitizedName` (`<first 32 hex chars of SHA-256>.<ext>`), `sanitizedSize`, `format`, and `auditAfter` over 100% of those bytes.
-  - Images: Re-running the same image produces a distinct SHA-256 and filename on every run due to CSPRNG pixel perturbation (non-idempotent by design).
-  - MP4/MOV: Re-running the same video produces an identical, deterministic SHA-256 and filename because container metadata scrubbing is deterministic and adds no random padding.
-- Zero-Trace PKZIP Builder (`src/core/utils/zip-export.ts`): Pure DataView STORED archive writer enforcing MS-DOS attributes and static timestamps (`1980-01-01 00:00:00`, zero extra fields), deterministic cascading filename deduplication (`deduplicateZipEntryNames`) strictly before pre-allocation non-ZIP64 bounds validation (`assertZipFits`, strictly below `0xFFFF` entries and `0xFFFFFFFF` bytes), and buffer zeroization in `try/finally`.
-- Security Hardening (`index.html`, `src/ui/`): DOM-API-only rendering (zero `innerHTML` interpolation of untrusted filenames, MIME types, or errors; Unicode BiDi/control stripping), `AbortController` queue cancellation and resource cleanup, hardened non-throwing EXIF/marker inspectors (`src/core/forensic/exif-inspector.ts`, `src/core/forensic/marker-parser.ts`), and strict meta CSP without `'unsafe-inline'`, `'unsafe-eval'`, `'wasm-unsafe-eval'`, or wildcard `img-src *`/`media-src *`.
+- Node.js >= 20 (CI runs Node 22)
+- npm >= 10
 
-## 3. Supported Formats
+## Build and Commands
 
-- Images (primary): JPEG, PNG, WebP, BMP, TIFF, GIF (static frame output as RFC 9649 WebP).
-- Video (secondary, container metadata only): MP4, MOV.
-- Rejected explicitly: MKV, WebM, MP3, WAV, OGG, FLAC, AAC, M4A, and unrecognized file types.
-
-## 4. Development, Build, and Local CSP Verification
-
-### Requirements
-- Node.js 20 or higher
-- npm 10 or higher
-
-### Commands
 ```bash
-# Install devDependencies
-npm install
-
-# Run automated Node test suite
-npm test
-
-# Type-check strictly without emitting files
-npx tsc --noEmit
-
-# Build production static bundle to ./dist
-npm run build
-
-# Preview production bundle locally (use this for CSP verification)
-npm run preview
-
-# Start Vite development server (HMR only)
-npm run dev
+npm ci              # Install devDependencies (or npm install)
+npm test            # Run automated verification suite (tsx --test tests/anti-forensics.test.ts)
+npx tsc --noEmit    # Strict TypeScript type-check
+npm run build       # Type-check and build static bundle into ./dist
+npm run preview     # Serve ./dist locally (use this to verify strict CSP)
+npm run dev         # Start Vite dev server (HMR conflicts with production meta CSP)
 ```
 
-### Local Browser CSP Verification Note
-The meta Content-Security-Policy in `index.html` intentionally omits `'unsafe-inline'`, `'unsafe-eval'`, and `'wasm-unsafe-eval'`. Vite's development server (`npm run dev`) injects HMR client scripts that conflict with strict production CSP. Always verify browser runtime behavior and zero CSP console violations against the built output using `npm run build && npm run preview`.
+## Runtime Specs
 
-## 5. Deployment
+| Parameter / Invariant | Value | Source |
+| --- | --- | --- |
+| `MAX_IMAGE_DIMENSION` | `16384` px | `src/core/image/image-header-guard.ts` |
+| `MAX_IMAGE_PIXELS` | `64_000_000` | `src/core/image/image-header-guard.ts` |
+| `MAX_IMAGE_EDGE` | `1920` px | `src/core/image/image-sanitizer.ts`, `src/core/workers/image.worker.ts` |
+| `WEBP_QUALITY` | `0.6` (fail-closed: `WEBP_ENCODE_UNSUPPORTED`) | `src/core/image/image-sanitizer.ts`, `src/core/workers/image.worker.ts` |
+| `ACTIVE_TILE_SIZE` / `DWT_TILE_HALO` | `512` / `16` px | `src/core/image/prnu-defense.ts` |
+| `CALIBRATED_MAX_DELTA_LUMA` | `8.0` | `src/core/image/prnu-defense.ts` |
+| `MAX_MEDIA_FILE_BYTES` | `268435456` (256 MiB) | `src/core/types.ts` |
+| `DefenseLevel` | `standard`, `hardened`, `paranoid` (default `paranoid`) | `src/core/types.ts`, `src/core/pipeline.ts` |
+| Output naming | `<first 32 hex chars of SHA-256>.<ext>` | `src/core/forensic/finalize-output.ts` |
+| Output repeatability | Images: distinct per run (CSPRNG); MP4/MOV: deterministic | `src/core/pipeline.ts`, `src/core/media/media-sanitizer.ts` |
+| ZIP bounds | Non-ZIP64 (`< 0xFFFF` entries, `< 0xFFFFFFFF` bytes), timestamp `1980-01-01 00:00:00` | `src/core/utils/zip-export.ts` |
 
-Static production assets are emitted to `./dist` and deployed via GitHub Actions on push to `main` (`.github/workflows/deploy.yml`).
+## Deployment
 
-## 6. License
+Pushes to `main` trigger `.github/workflows/deploy.yml`: `npm ci`, `npm run build`, `npm test`, and publish `./dist` to the `gh-pages` branch.
 
-MIT License. Copyright (c) 2026 Mochilamv & Antigravity (AI).
+## License
+
+MIT. Copyright (c) 2026 Mochilamv & Antigravity (AI).
